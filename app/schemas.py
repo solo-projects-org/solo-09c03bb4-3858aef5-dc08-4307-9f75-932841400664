@@ -47,6 +47,16 @@ class RevisionIngestRequest(BaseModel):
     revisions: list[RevisionItem] = Field(..., min_length=1)
 
 
+class WithdrawRequest(BaseModel):
+    report_date: date = Field(..., description="日报日期（应报日）")
+    flight_no: str = Field(..., min_length=1, description="要从应报名单撤下的航班号")
+
+    @field_validator("flight_no")
+    @classmethod
+    def _strip_flight(cls, v: str) -> str:
+        return v.strip()
+
+
 class TrialRequest(BaseModel):
     report_date: date
     trial_start: AwareDatetime = Field(..., description="试算起点，带时区")
@@ -100,3 +110,21 @@ class SimpleAck(BaseModel):
     report_date: str
     accepted: list[str] = []
     ignored_duplicates: list[str] = []
+    reactivated: list[str] = Field(
+        default=[], description="本次重新纳入（另起一轮报送）的航班"
+    )
+
+
+class WithdrawAck(BaseModel):
+    commit_id: int = Field(..., description="本次撤下生成的台账提交号")
+    report_date: str
+    withdrawn: list[str] = Field(..., description="实际撤下的航班号")
+
+
+class FlightRoundOut(BaseModel):
+    flight_no: str
+    round_no: int
+    started_commit_id: int
+    ended_commit_id: int | None = Field(
+        None, description="撤下时的台账提交号；null 表示当前在册"
+    )

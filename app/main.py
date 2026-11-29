@@ -14,12 +14,15 @@ from .domain import RevisionRecord, compute_trial
 from .schemas import (
     CommitOut,
     FlightIngestRequest,
+    FlightRoundOut,
     FlightTrialOut,
     RevisionIngestRequest,
     SimpleAck,
     TransitionOut,
     TrialOut,
     TrialRequest,
+    WithdrawAck,
+    WithdrawRequest,
 )
 
 DEFAULT_DB_PATH = "/data/airport.db"
@@ -61,14 +64,55 @@ def register_flights(
     report_date = payload.report_date.isoformat()
     with db.connect() as conn:
         commit_id = db.create_commit(conn)
-        inserted = db.insert_flights(conn, report_date, payload.flight_nos, commit_id)
-        ignored = [f for f in payload.flight_nos if f not in inserted]
+        inserted, reactivated, ignored = db.upsert_flights(
+            conn, report_date, payload.flight_nos, commit_id
+        )
     return SimpleAck(
         commit_id=commit_id,
         report_date=report_date,
-        accepted=inserted,
+        accepted=inserted + reactivated,
         ignored_duplicates=ignored,
+        reactivated=reactivated,
     )
+
+
+@app.post("/api/flights/withdraw", response_model=WithdrawAck, status_code=201)
+def withdraw_flight(
+    payload: WithdrawRequest, db: Database = Depends(get_db)
+) -> WithdrawAck:
+    """航班改由别的机场起飞：从本站日报应报名单撤下，返回台账提交号。
+
+    撤下后查名单与试算均略过该班；原登记接口重新纳入时另起一轮报送。
+    """
+    report_date = payload.report_date.isoformat()
+    with db.connect() as conn:
+        active = db.get_active_round(conn, report_date, payload.flight_no)
+        if active is None:
+            # 未登记或已撤下：无可撤下的在册航班
+            if not _ever_registered(conn, report_date, payload.flight_no):
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"航班 {payload.flight_no} 在 {report_date} 未登记为应报航班",
+                )
+            raise HTTPException(
+                status_code=409,
+                detail=f"航班 {payload.flight_no} 在 {report_date} 已撤下，无需重复撤下",
+            )
+        commit_id = db.create_commit(conn)
+        db.withdraw_flight(conn, report_date, payload.flight_no, commit_id)
+    return WithdrawAck(
+        commit_id=commit_id, report_date=report_date, withdrawn=[payload.flight_no]
+    )
+
+
+def _ever_registered(
+    conn, report_date: str, flight_no: str
+) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM flights WHERE flight_no=? AND report_date=?",
+        (flight_no, report_date),
+    ).fetchone()
+    return row is not None
 
 
 @app.post("/api/revisions", response_model=SimpleAck, status_code=201)
@@ -77,19 +121,26 @@ def register_revisions(
 ) -> SimpleAck:
     report_date = payload.report_date.isoformat()
     with db.connect() as conn:
-        # 整批校验：航班必须已登记，修订号不可重复；任一条失败则整批回滚
+        # 整批校验：提交时每班必须在册（只要有一班不在册，整批退回）；
+        # 修订号按原规则判重（同一航班同一报表日全局唯一）。任一条失败整批回滚。
+        active_rounds: dict[str, int] = {}
         for item in payload.revisions:
-            if not db.flight_exists(conn, report_date, item.flight_no):
+            active = db.get_active_round(conn, report_date, item.flight_no)
+            if active is None:
                 raise HTTPException(
                     status_code=404,
-                    detail=f"航班 {item.flight_no} 在 {report_date} 未登记为应报航班",
+                    detail=(
+                        f"航班 {item.flight_no} 在 {report_date} 当前不在应报名单"
+                        "（未登记或已撤下），整批修订退回"
+                    ),
                 )
+            active_rounds[item.flight_no] = active["round_no"]
             if db.revision_exists(conn, report_date, item.flight_no, item.revision):
                 raise HTTPException(
                     status_code=409,
                     detail=(
                         f"航班 {item.flight_no} 修订号 {item.revision} 已存在，"
-                        "同一航班修订号必须唯一"
+                        "同一航班修订号必须唯一（跨轮次不重置）"
                     ),
                 )
 
@@ -104,8 +155,11 @@ def register_revisions(
                 ingested_at=item.ingested_at,
                 status=item.status,
                 commit_id=commit_id,
+                round_no=active_rounds[item.flight_no],
             )
-            accepted.append(f"{item.flight_no}#rev{item.revision}")
+            accepted.append(
+                f"{item.flight_no}#rev{item.revision}#r{active_rounds[item.flight_no]}"
+            )
     return SimpleAck(
         commit_id=commit_id, report_date=report_date, accepted=accepted
     )
@@ -121,6 +175,24 @@ def get_flights(
     with db.connect() as conn:
         flights = db.list_flights(conn, report_date.isoformat())
     return {"report_date": report_date.isoformat(), "flight_nos": flights}
+
+
+@app.get("/api/flights/rounds", response_model=list[FlightRoundOut])
+def get_flight_rounds(
+    report_date: date = Query(...), db: Database = Depends(get_db)
+) -> list[FlightRoundOut]:
+    """每班的报送轮次历史（入册/撤下对应的台账提交号）。"""
+    with db.connect() as conn:
+        rows = db.list_rounds(conn, report_date.isoformat())
+    return [
+        FlightRoundOut(
+            flight_no=r["flight_no"],
+            round_no=r["round_no"],
+            started_commit_id=r["started_commit_id"],
+            ended_commit_id=r["ended_commit_id"],
+        )
+        for r in rows
+    ]
 
 
 @app.get("/api/commits", response_model=list[CommitOut])
@@ -167,13 +239,6 @@ def create_trial(
     report_date = payload.report_date.isoformat()
 
     with db.connect() as conn:
-        expected = db.list_flights(conn, report_date)
-        if not expected:
-            raise HTTPException(
-                status_code=400,
-                detail=f"{report_date} 尚无应报航班登记，无法试算",
-            )
-
         if payload.ledger_commit_id is not None:
             commit_row = db.get_commit(conn, payload.ledger_commit_id)
             if commit_row is None:
@@ -188,6 +253,17 @@ def create_trial(
                 raise HTTPException(status_code=409, detail="台账尚无任何提交")
             ledger_commit_id = latest
 
+        # 用该提交时刻的应报名单（撤下/重纳轮次按提交边界还原）
+        roster = db.roster_snapshot(conn, report_date, ledger_commit_id)
+        if not roster:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"{report_date} 在台账提交 {ledger_commit_id} 时无在册应报航班，"
+                    "无法试算"
+                ),
+            )
+        expected = [r["flight_no"] for r in roster]
         rows = db.list_snapshot_revisions(conn, report_date, ledger_commit_id)
 
     records = [

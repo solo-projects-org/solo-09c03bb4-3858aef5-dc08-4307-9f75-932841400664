@@ -16,6 +16,15 @@
 6. 复核时仍有缺报：`close_at` 返回 `null`，并在 `missing_flights` 列出航班。
 7. **一次试算只用同一已提交台账**：每次录入生成一个提交（commit，即台账快照）。
    试算可显式指定 `ledger_commit_id`；回填期间继续录入不会改变旧快照的试算结果。
+8. **撤下与报送轮次**：航班改由别的机场起飞时，可按日报日期 + 航班号把它从本站
+   应报名单撤下，撤下本身生成一个台账提交并返回提交号。撤下后查名单与试算都略过
+   该班；用原登记接口重新纳入时**另起一轮报送**。
+   - 重新纳入的本轮若复核时尚无任何入仓状态，该班计为**缺报**。
+   - 修订号仍按原规则判重：同一航班同一报表日全局唯一，**跨轮次不重置**。
+   - 修订按实际提交时刻的名单与所在轮次入账：提交时任一航班不在册，**整批退回**。
+   - 按旧提交号重算时，还原**当时的名单**与每班**当时那一轮**已提交的修订；
+     撤下期间的修订不进入任何快照。
+   - 升级旧库时，既有登记与修订整体作为**第 1 轮**报送，无需人工迁移。
 
 ## 技术栈与目录
 
@@ -25,13 +34,15 @@
 ```
 app/
   domain.py     # 关账试算纯领域逻辑
-  database.py   # SQLite 建表与访问
+  database.py   # SQLite 建表、旧库迁移（轮次）与访问
   schemas.py    # Pydantic 请求/响应模型（时间强制带时区）
   main.py       # FastAPI 路由
-tests/          # pytest：领域单测 + API 集成测试（共 16 个用例）
+tests/          # pytest：领域单测 + API 集成测试（共 23 个用例）
 scripts/
   demo.sh       # curl 全流程演示（含暂时对齐后又变动）
-  verify_demo.py# 对运行中服务做断言复核（仅标准库）
+  demo_withdraw.sh  # curl 演示：撤下 / 重新纳入 / 旧提交号重算
+  verify_demo.py    # 对运行中服务做断言复核（仅标准库）
+  verify_withdraw.py# 撤下/重纳/旧版重算的断言复核（仅标准库）
 Dockerfile
 docker-compose.yml
 ```
@@ -60,15 +71,52 @@ APP_DB_PATH=./data/airport.db .venv/bin/python -m uvicorn app.main:app --port 80
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| POST | `/api/flights` | 登记某日应报航班（幂等），生成提交 |
+| POST | `/api/flights` | 登记某日应报航班（幂等）；已撤下航班由此重新纳入并另起一轮，生成提交 |
+| POST | `/api/flights/withdraw` | 按日报日期 + 航班号撤下，返回台账提交号 |
+| GET  | `/api/flights?report_date=` | 查询当前在册应报航班（不含已撤下） |
+| GET  | `/api/flights/rounds?report_date=` | 各班报送轮次历史（入册/撤下提交号） |
 | POST | `/api/revisions` | 录入一批状态修订（整批校验，失败回滚），生成提交 |
-| GET  | `/api/flights?report_date=` | 查询应报航班 |
 | GET  | `/api/commits`、`/api/commits/{id}` | 台账提交（快照）列表/详情 |
 | POST | `/api/trials` | 创建试算；可带 `ledger_commit_id` 固定台账快照 |
 | GET  | `/api/trials`、`/api/trials/{id}` | 历史试算查询 |
 
 所有时间字段必须是带时区的 ISO-8601（推荐 UTC，后缀 `Z`），状态可用中文
 （准点/延误/取消）或英文枚举（`ON_TIME`/`DELAYED`/`CANCELLED`）。
+
+### 撤下、重新纳入与旧版重算
+
+```bash
+# 撤下：航班改由别的机场起飞，返回台账提交号 commit_id
+curl -X POST http://localhost:8000/api/flights/withdraw \
+  -H 'Content-Type: application/json' \
+  -d '{"report_date": "2026-11-29", "flight_no": "CA2003"}'
+
+# 撤下后 GET /api/flights 与试算均不含 CA2003；撤下期间给它报修订会整批退回（404）
+
+# 重新纳入：走原登记接口，响应 reactivated 标注，另起一轮报送
+curl -X POST http://localhost:8000/api/flights \
+  -H 'Content-Type: application/json' \
+  -d '{"report_date": "2026-11-29", "flight_nos": ["CA2003"]}'
+
+# 本轮尚无入仓 -> 试算 close_at=null、missing_flights=["CA2003"]
+# 轮次历史（第 1 轮 ended_commit_id 为撤下提交号，第 2 轮在册）
+curl 'http://localhost:8000/api/flights/rounds?report_date=2026-11-29'
+
+# 按旧提交号重算：用当时名单与每班当时那一轮已提交的修订
+curl -X POST http://localhost:8000/api/trials \
+  -H 'Content-Type: application/json' \
+  -d '{"report_date": "2026-11-29",
+       "trial_start": "2026-11-29T08:00:00Z",
+       "review_at": "2026-11-29T12:00:00Z",
+       "ledger_commit_id": 3}'
+```
+
+完整可试跑序列（自动提取各步提交号）与断言复核：
+
+```bash
+scripts/demo_withdraw.sh                          # 打印每步原始 JSON
+python -I scripts/verify_withdraw.py              # 对结果做断言复核
+```
 
 ### 能试出“暂时对齐后又变动”的请求
 
@@ -123,13 +171,19 @@ scripts/demo.sh                       # 打印每步原始 JSON
 - 缺报 → `close_at=null` 且列出缺报航班；
 - 试算起点前钳制、晚于复核的入仓不可见、跨零点窗口；
 - 回填期间用旧 `ledger_commit_id` 复算结果不变；
-- 修订号冲突 409、未登记航班 404、无时区时间/非法状态 422；
-- 航班登记幂等、提交与历史试算可查询。
+- 修订号冲突 409、未登记/不在册航班 404、无时区时间/非法状态 422；
+- 航班登记幂等、提交与历史试算可查询；
+- 撤下后名单与试算略过该班、撤下期间修订整批退回、重复撤下 409；
+- 重新纳入另起一轮、本轮无入仓计缺报、修订号跨轮仍判重；
+- 旧提交号重算还原当时名单与当时轮次修订；旧库迁移后既有数据作为首轮报送。
 
 ## 已知限制 / 剩余工作
 
-- 本开发环境未安装 Docker（且无 sudo 安装权限），Compose 文件已做 YAML 与配置静态校验，
-  实际 `docker compose up` 需在有 Docker 的机器上执行；本地以 uvicorn 等价启动并完成了全流程自测。
+- 本开发环境未安装 Docker（且无 sudo 安装权限），Compose 文件与 Dockerfile 已做
+  YAML/关键指令静态校验，实际 `docker compose up --build` 需在有 Docker 的机器上执行；
+  本地以 uvicorn 等价启动并完成了含撤下/重纳/旧版重算的全流程自测。
 - 当前为单实例 SQLite + WAL，写入靠 `busy_timeout` 串行化；如需多实例水平扩展，
   可将 `database.py` 替换为 Postgres 实现，领域层与 API 无需改动。
-- 修订只做“同航班修订号唯一”校验，暂未校验修订号必须连续或入仓时刻单调。
+- 修订只做“同航班修订号全局唯一”校验，暂未校验修订号必须连续或入仓时刻单调；
+  撤下期间入仓的修订会被接口拒绝，因此库内不会出现无轮次归属的修订。
+- 撤下粒度为单个航班；如需一次撤下多班，可循环调用接口（每次各生成一个提交）。
