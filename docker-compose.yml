@@ -1,0 +1,15 @@
+services:
+  api:
+    build: .
+    image: airport-close-trial:latest
+    container_name: airport-close-trial
+    ports:
+      - "8000:8000"
+    environment:
+      APP_DB_PATH: /data/airport.db
+    volumes:
+      - airport-data:/data
+    restart: unless-stopped
+
+volumes:
+  airport-data:
